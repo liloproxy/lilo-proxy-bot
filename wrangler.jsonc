@@ -24,8 +24,8 @@
   "COOLDOWN_SEC": "1800",
   "RUNTIME_PROFILE": "cloudflare-free",
   "PUBLIC_URL": "https://lilo-proxy-bot.liloproxy.workers.dev",
-  "POOL_MODE": "off",
-  "POOL_URL": "",
+  "POOL_MODE": "github",
+  "POOL_URL": "https://github.com/liloproxy/lilo-proxy-bot/releases/download/pool-latest/pool.json.gz",
   "POOL_MAX_AGE_SEC": "2700"
  },
  "workers_dev": true

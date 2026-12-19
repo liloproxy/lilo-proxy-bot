@@ -27,7 +27,7 @@ const arg=(k:string,d:number)=>{const v=process.argv.find(a=>a.startsWith('--'+k
 const NO_CHECK=process.argv.includes('--no-check');
 const CHECK_PROXY_LIMIT=arg('check-proxies',4000);
 const CHECK_CONFIG_LIMIT=arg('check-configs',3000);
-const CONCURRENCY=arg('concurrency',50);
+const CONCURRENCY=arg('concurrency',150);
 const OUT=process.env.POOL_OUT??'dist-pool';
 const STATE=process.env.POOL_STATE??'.pool-state';
 mkdirSync(OUT,{recursive:true});mkdirSync(STATE,{recursive:true});
