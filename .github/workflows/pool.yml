@@ -17,7 +17,9 @@ concurrency:
 jobs:
   pool:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # Build is a few minutes; fail fast instead of blocking the 15-min cron
+    # queue if a stage ever hangs again.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

@@ -43,7 +43,10 @@ async function mapLimit<T,R>(items:T[],limit:number,fn:(x:T)=>Promise<R>):Promis
 // Node socket factory matching the Worker healthcheck interface.
 const nodeSocketFactory:SocketFactory=(host,port)=>new Promise<ProxySocket>((resolve,reject)=>{
  const sock=connect({host,port});const chunks:Buffer[]=[];let waiter:((b:Uint8Array)=>void)|null=null;
- const timer=setTimeout(()=>{sock.destroy();reject(new Error('connect timeout'));},6000);
+ // 4.5s < withSocket's 5s race timeout, so a slow connect is destroyed here
+ // instead of resolving late and leaking an idle socket that holds the
+ // process open long after the pool is written.
+ const timer=setTimeout(()=>{sock.destroy();reject(new Error('connect timeout'));},4500);
  sock.on('connect',()=>{clearTimeout(timer);resolve({
   async write(d){sock.write(Buffer.from(d));},
   read(timeoutMs){return new Promise<Uint8Array>((res,rej)=>{
@@ -52,7 +55,7 @@ const nodeSocketFactory:SocketFactory=(host,port)=>new Promise<ProxySocket>((res
    waiter=b=>{clearTimeout(t);res(b);};});},
   async close(){sock.destroy();}});});
  sock.on('data',(b:Buffer)=>{if(waiter){const w=waiter;waiter=null;w(b);}else chunks.push(b);});
- sock.on('error',e=>{clearTimeout(timer);reject(e);});});
+ sock.on('error',e=>{clearTimeout(timer);sock.destroy();reject(e);});});
 const tcpCheck=async(host:string,port:number)=>{
  const started=Date.now();
  try{const s=await nodeSocketFactory(host,port);await s.close();
@@ -83,11 +86,14 @@ async function fetchSource(source:Source):Promise<Fetched>{
    if(!isSafeSourceUrl(url))throw new Error('unsafe redirect');
    res=await fetch(url,{redirect:'manual',headers,signal:AbortSignal.timeout(30000)});
    if([301,302,303,307,308].includes(res.status)){
-    const loc=res.headers.get('location');if(!loc)throw new Error('redirect w/o location');
+    const loc=res.headers.get('location');
+    await res.body?.cancel().catch(()=>undefined);
+    if(!loc)throw new Error('redirect w/o location');
     url=new URL(loc,url).href;continue;}
    break;}
   if(!res)throw new Error('fetch failed');
   if(res.status===304){
+   await res.body?.cancel().catch(()=>undefined);
    // Carry over this source's items from the previous pool.
    const tag=`"${source.name}"`;
    const proxies=(prevPool?.proxies??[]).filter(p=>p.source_ids.includes(tag))
@@ -102,7 +108,8 @@ async function fetchSource(source:Source):Promise<Fetched>{
      countryName:c.country_name??undefined,latencyMs:c.latency_ms??undefined,
      meta:c.meta?JSON.parse(c.meta):undefined}));
    return{source,proxies,configs,ok:true,unchanged:true};}
-  if(!res.ok)throw new Error('HTTP '+res.status);
+  if(!res.ok){await res.body?.cancel().catch(()=>undefined);
+   throw new Error('HTTP '+res.status);}
   const text=await res.text();
   if(text.length>8_000_000)throw new Error('source too large');
   state[source.name]={etag:res.headers.get('etag')??undefined,
@@ -149,6 +156,7 @@ const IPV4=/^(?:\d{1,3}\.){3}\d{1,3}$/;
 const needGeo=[...new Set([...pMap.values()].map(m=>m.p.host)
  .concat([...cMap.values()].map(m=>m.c.host)))]
  .filter(h=>IPV4.test(h)&&!geoCache[h]).slice(0,2000);
+const tGeo=Date.now();
 for(let i=0;i<needGeo.length;i+=100){
  try{const r=await fetch('http://ip-api.com/batch?fields=status,country,countryCode,city,as,query',
    {method:'POST',signal:AbortSignal.timeout(20000),
@@ -158,8 +166,10 @@ for(let i=0;i<needGeo.length;i+=100){
    if(row.status==='success'&&row.query)geoCache[row.query]=
     {country:row.countryCode,countryName:row.country,city:row.city,asn:row.as?.slice(0,80)};
  }catch{/* GeoIP is best-effort */}
- await new Promise(r=>setTimeout(r,1500)); // respect free rate limit
+ if(i+100<needGeo.length)
+  await new Promise(r=>setTimeout(r,1500)); // respect free rate limit
 }
+console.log(`stage geoip: ${Math.round((Date.now()-tGeo)/1000)}s (${needGeo.length} lookups)`);
 writeFileSync(geoPath,JSON.stringify(geoCache));
 const geoOf=(host:string)=>geoCache[host]??{};
 
@@ -235,7 +245,13 @@ const readyProxies=capPer(proxyRows.filter(p=>p.active&&
 const readyConfigs=capPer(configRows.filter(c=>c.active&&
  ['verified','source_verified'].includes(c.health)),c=>c.type,1000,4000);
 
+// generatedAt is stamped after health checks, immediately before writing,
+// and ready rows are re-stamped as seen now: the Worker treats
+// source_verified rows as fresh for 30 min from last_seen_at, so anchoring
+// to script start would age the pool before it is even published.
 const generatedAt=Math.floor(Date.now()/1000);
+for(const r of [...readyProxies,...readyConfigs]){
+ r.last_seen_at=generatedAt;r.expires_at=generatedAt+48*3600;}
 const stats:PoolStats={generatedAt,sourcesTotal:sources.length,
  sourcesOk:fetched.filter(f=>f.ok).length,sourcesFailed:fetched.filter(f=>!f.ok).length,
  proxiesTotal:proxyRows.length,proxiesDeliverable:readyProxies.length,
@@ -257,7 +273,13 @@ writeFileSync(`${OUT}/pool.sha256`,
  createHash('sha256').update(json).digest('hex')+'  pool.json\n');
 writeFileSync(prevPoolPath,json);
 writeFileSync(statePath,JSON.stringify(state));
-console.log(`pool: ${readyProxies.length} proxies, ${readyConfigs.length} configs, `+
+const summary=`pool: ${readyProxies.length} proxies, ${readyConfigs.length} configs, `+
  `${stats.sourcesOk}/${stats.sourcesTotal} sources ok, `+
- `${Math.round(gzipSync(json).length/1024)} KiB gz`);
-if(!readyProxies.length&&!readyConfigs.length){console.error('empty pool');process.exit(1);}
+ `${Math.round(gzipSync(json).length/1024)} KiB gz, `+
+ `total ${Math.round((Date.now()-t0)/1000)}s`;
+if(!readyProxies.length&&!readyConfigs.length){
+ console.error(summary+'\nempty pool');process.exit(1);}
+// Exit explicitly: idle keep-alive/proxy sockets must never hold the
+// process (and thus publishing) open after the pool is written.
+await new Promise<void>(r=>process.stdout.write(summary+'\n',()=>r()));
+process.exit(0);

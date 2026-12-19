@@ -31,10 +31,16 @@ export interface CheckResult{ok:boolean;method:string;latencyMs:number;reason?:s
 const enc=new TextEncoder(),dec=new TextDecoder();
 async function withSocket(factory:SocketFactory,host:string,port:number,
  fn:(s:ProxySocket)=>Promise<void>,timeoutMs=5000):Promise<CheckResult&{method:string}>{
- const started=Date.now();let socket:ProxySocket|null=null;
+ const started=Date.now();let socket:ProxySocket|null=null;let timedOut=false;
  try{
-  socket=await Promise.race([factory(host,port),
-   new Promise<never>((_,rej)=>setTimeout(()=>rej(new Error('connect timeout')),timeoutMs))]);
+  const connecting=factory(host,port);
+  // If connect loses the timeout race, close the late socket so it cannot
+  // leak and hold the process/event loop open.
+  connecting.then(s=>{if(timedOut)void s.close().catch(()=>undefined);},
+   ()=>undefined);
+  socket=await Promise.race([connecting,
+   new Promise<never>((_,rej)=>setTimeout(()=>{timedOut=true;
+    rej(new Error('connect timeout'));},timeoutMs))]);
   await fn(socket);
   return{ok:true,method:'',latencyMs:Date.now()-started};
  }catch(e){
@@ -134,6 +140,7 @@ export async function checkWebProxy(host:string,fetchFn:typeof fetch=fetch):Prom
   const res=await fetchFn(`https://${host}/`,{method:'GET',signal:ctrl.signal,redirect:'manual',
    headers:{'user-agent':'LiloProxyBot/2.0 health-check'}});
   clearTimeout(timer);
+  await res.body?.cancel().catch(()=>undefined);
   // Any HTTP response over valid TLS proves 443/TLS reachability; bridge capability
   // is not documented for probing, so we do not fake a deeper check.
   return{ok:true,method:'https443-tls',latencyMs:Date.now()-started,
