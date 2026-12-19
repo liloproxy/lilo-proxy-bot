@@ -25,6 +25,11 @@ export const flagEmoji=(cc:string)=>/^[A-Z]{2}$/.test(cc)?String.fromCodePoint(.
 export const userLang=langOf;
 export const deviceOf=(u:{device?:string|null}):Platform|null=>
  u.device&&isPlatform(u.device)?u.device:null;
+// D1-outage degradation: DB-backed extras reply honestly instead of
+// throwing 'internal error'; pool delivery/menu keep working.
+export const DEGRADED_MSG='⏳ این بخش موقتاً در دسترس نیست (محدودیت روزانه دیتابیس)؛ تحویل پروکسی/کانفیگ از مخزن سالم ادامه دارد. چند ساعت دیگر دوباره امتحان کن.';
+async function dbTry<T>(fn:()=>Promise<T>,fallback:T):Promise<T>{
+ try{return await fn();}catch{return fallback;}}
 export function deviceButtons(lang:'fa'|'en'='fa',current?:Platform|null){
  return [PLATFORMS.slice(0,3).map(p=>btn((current===p?'✅ ':'')+PLATFORM_LABEL[p][lang],`device:${p}`)),
   PLATFORMS.slice(3).map(p=>btn((current===p?'✅ ':'')+PLATFORM_LABEL[p][lang],`device:${p}`))];}
@@ -162,7 +167,8 @@ export async function botCommand(ctx:Ctx):Promise<boolean>{
   case '/start':case '/menu':case '/proxy':case '/proxies':{
    if(ctx.args[0]?.startsWith('ref_'))
     await registerReferral(env,user,ctx.args[0].slice(4)).catch(()=>false);
-   const s=await proxyStats(env);const cs=await configStats(env);
+   const s=await proxyStats(env).catch(()=>({deliverable:0,sources:0}));
+   const cs=await configStats(env).catch(()=>({byType:[] as {type:string;n:number;healthy:number}[]}));
    const cfgFresh=cs.byType.reduce((a,b)=>a+b.healthy,0);
    const cdMin=Math.max(1,Math.round(await cooldownSec(env,user)/60));
    const askDevice=!deviceOf(user);
@@ -213,17 +219,19 @@ export async function botCommand(ctx:Ctx):Promise<boolean>{
     [Object.entries(OPERATORS).map(([k,v])=>btn((user.operator===k?'✅ ':'')+v,'operator:'+k)),...backMenu]);
    return true;}
   case '/invite':{
-   const codeRef=await ensureReferralCode(env,user.telegram_id);
-   const stats=await env.DB.prepare(`SELECT COUNT(*) total,SUM(rewarded_at IS NOT NULL) rewarded
+   const codeRef=await dbTry(()=>ensureReferralCode(env,user.telegram_id),null);
+   if(!codeRef){await reply(ctx,DEGRADED_MSG,backMenu);return true;}
+   const stats=await dbTry(async()=>env.DB.prepare(`SELECT COUNT(*) total,SUM(rewarded_at IS NOT NULL) rewarded
     FROM referrals WHERE inviter_id=?`).bind(user.telegram_id)
-    .first<{total:number;rewarded:number}>();
+    .first<{total:number;rewarded:number}>(),null);
    const link=`https://t.me/${env.BOT_USERNAME??'LiloProxyBot'}?start=ref_${codeRef}`;
    await reply(ctx,`🎁 <b>دعوت دوستان — کاملاً رایگان</b>\nلینک تو:\n${code(link)}\nهر دوست جدیدی که اولین پروکسی‌اش را بگیرد، زمان انتظارت <b>۱۰ دقیقه کمتر</b> می‌شود (حداقل ۵ دقیقه).\nدعوت‌ها: ${faNum(stats?.total??0)} | پاداش‌گرفته: ${faNum(stats?.rewarded??0)} | کاهش فعلی: ${faNum(user.cooldown_bonus_min??0)} دقیقه`,
     [[{text:'📤 اشتراک‌گذاری لینک دعوت',url:'https://t.me/share/url?url='+encodeURIComponent(link)+'&text='+encodeURIComponent('پروکسی و کانفیگ سالم رایگان')}],[...backMenu].flat()]);
    return true;}
   case '/mysub':{
    const base=(env.PUBLIC_URL??'https://lilo-proxy-bot.liloproxy.workers.dev').replace(/\/$/,'');
-   const token=await getOrCreateSubToken(env,user.telegram_id,ctx.args[0]==='rotate');
+   const token=await dbTry(()=>getOrCreateSubToken(env,user.telegram_id,ctx.args[0]==='rotate'),undefined);
+   if(token===undefined){await reply(ctx,DEGRADED_MSG,backMenu);return true;}
    if(!token){await reply(ctx,'🔗 اشتراک شخصی تو فعال است (لینک فقط یک بار نشان داده می‌شود).\nبرای ساخت لینک جدید و باطل‌کردن قبلی: /mysub rotate');return true;}
    await reply(ctx,`🔗 <b>اشتراک شخصی خودکاربه‌روز</b> (این لینک را نگه دار؛ فقط همین یک بار نشان داده می‌شود)\nV2Ray:\n${code(base+'/sub/'+token)}\nClash:\n${code(base+'/sub/'+token+'/clash')}\nsing-box:\n${code(base+'/sub/'+token+'/singbox')}\n⏳ به‌روزرسانی حداکثر یک بار در هر زمان انتظار؛ باطل‌کردن: /mysub rotate`);
    return true;}
@@ -263,15 +271,16 @@ export async function botCommand(ctx:Ctx):Promise<boolean>{
    const cur=userLang(user);const next=cur==='fa'?'en':'fa';
    let state:Record<string,unknown>={};try{state=JSON.parse(user.state_data??'{}');}catch{/*reset*/}
    state.lang=next;
-   await env.DB.prepare('UPDATE users SET state_data=? WHERE telegram_id=?')
-    .bind(JSON.stringify(state),user.telegram_id).run();
+   await dbTry(async()=>{await env.DB.prepare('UPDATE users SET state_data=? WHERE telegram_id=?')
+    .bind(JSON.stringify(state),user.telegram_id).run();},undefined);
    await reply(ctx,next==='en'?'🌐 Language: English (menus, help & delivery cards).':'🌐 زبان: فارسی (منو و راهنما)',
     mainMenu({...user,state_data:JSON.stringify(state)},next));
    return true;}
   case '/device':{
    const arg=(ctx.args[0]??'').toLowerCase();
-   if(isPlatform(arg)){await env.DB.prepare('UPDATE users SET device=? WHERE telegram_id=?')
-     .bind(arg,user.telegram_id).run();user.device=arg;
+   if(isPlatform(arg)){await dbTry(async()=>{await env.DB.prepare(
+     'UPDATE users SET device=? WHERE telegram_id=?').bind(arg,user.telegram_id).run();},undefined);
+    user.device=arg;
     await reply(ctx,`📱 دستگاهت ثبت شد: <b>${PLATFORM_LABEL[arg][userLang(user)]}</b>\nاز این به بعد روی هر تحویل، برنامه و آموزش همان دستگاه را می‌بینی.`,mainMenu(user));return true;}
    await reply(ctx,`📱 دستگاه فعلی: <b>${deviceOf(user)?PLATFORM_LABEL[deviceOf(user)!][userLang(user)]:'ثبت نشده'}</b>\nدستگاهت را انتخاب کن تا برنامه و آموزش درست هر کانفیگ را نشان بدهم:`,
     [...deviceButtons(userLang(user),deviceOf(user)),...backMenu]);return true;}
@@ -310,12 +319,13 @@ export async function botCommand(ctx:Ctx):Promise<boolean>{
    await reply(ctx,'فرمت: /find vless DE 443 یا /find mtproto DE\nانواع: mtproto webproxy socks5 socks4 http https vpngate sstp openvpn wireguard v2ray vless vmess trojan ss hysteria2');return true;}
   case '/countries':{
    const now=nowSec();
-   const r=await env.DB.prepare(`SELECT country,COUNT(*) n FROM proxies
+   const r=await dbTry(async()=>env.DB.prepare(`SELECT country,COUNT(*) n FROM proxies
      WHERE active=1 AND expires_at>? AND country IS NOT NULL AND length(country)=2
      AND health IN ('verified','tcp_reachable','source_verified')
      AND (last_health_at>? OR (health='source_verified' AND last_seen_at>?))
      GROUP BY country ORDER BY n DESC LIMIT 24`).bind(now,now-3600,now-1800)
-     .all<{country:string;n:number}>();
+     .all<{country:string;n:number}>(),null);
+   if(!r){await reply(ctx,DEGRADED_MSG+'\nبرای تحویل فوری /fastest یا /mtproto را بزن.',backMenu);return true;}
    const rows=(r.results??[]).reduce<{country:string;n:number}[][]>((acc,c,i)=>{
     if(i%4===0)acc.push([]);acc[acc.length-1]!.push(c);return acc;},[]);
    await reply(ctx,(r.results??[]).length?'🌍 <b>انتخاب کشور</b> (فقط کشورهای دارای پروکسی سالم آماده تحویل):':'🌍 فعلاً کشوری با پروکسی سالم آماده تحویل نیست؛ /fastest را امتحان کن.',
@@ -333,23 +343,24 @@ export async function botCommand(ctx:Ctx):Promise<boolean>{
    return true;}
   case '/favorites':case '/history':case '/myproxies':{
    const fav=ctx.cmd==='/favorites';
-   const r=fav?await env.DB.prepare(`SELECT p.*,f.created_at delivered_at FROM proxy_favorites f JOIN proxies p ON p.id=f.proxy_id
+   const r=await dbTry(async()=>fav?env.DB.prepare(`SELECT p.*,f.created_at delivered_at FROM proxy_favorites f JOIN proxies p ON p.id=f.proxy_id
     WHERE f.telegram_id=? ORDER BY f.created_at DESC LIMIT 6`).bind(user.telegram_id).all<ProxyRow&{delivered_at:number}>()
-    :await env.DB.prepare(`SELECT p.*,d.created_at delivered_at FROM proxy_deliveries d
+    :env.DB.prepare(`SELECT p.*,d.created_at delivered_at FROM proxy_deliveries d
     JOIN proxies p ON p.id=d.proxy_id WHERE d.telegram_id=? ORDER BY d.id DESC LIMIT 6`)
-    .bind(user.telegram_id).all<ProxyRow&{delivered_at:number}>();
-   const cr=fav?await env.DB.prepare(`SELECT c.*,f.created_at delivered_at FROM config_favorites f JOIN configs c ON c.id=f.config_id
+    .bind(user.telegram_id).all<ProxyRow&{delivered_at:number}>(),null);
+   const cr=await dbTry(async()=>fav?env.DB.prepare(`SELECT c.*,f.created_at delivered_at FROM config_favorites f JOIN configs c ON c.id=f.config_id
     WHERE f.telegram_id=? ORDER BY f.created_at DESC LIMIT 6`).bind(user.telegram_id).all<ConfigRow&{delivered_at:number}>()
-    :await env.DB.prepare(`SELECT c.*,d.created_at delivered_at FROM config_deliveries d
+    :env.DB.prepare(`SELECT c.*,d.created_at delivered_at FROM config_deliveries d
     JOIN configs c ON c.id=d.config_id WHERE d.telegram_id=? ORDER BY d.id DESC LIMIT 6`)
-    .bind(user.telegram_id).all<ConfigRow&{delivered_at:number}>();
+    .bind(user.telegram_id).all<ConfigRow&{delivered_at:number}>(),null);
+   if(!r&&!cr){await reply(ctx,DEGRADED_MSG,backMenu);return true;}
    type Item={at:number;text:string;row:ReturnType<typeof btn>[]};
    const items:Item[]=[
-    ...(r.results??[]).map(p=>({at:p.delivered_at,
+    ...(r?.results??[]).map(p=>({at:p.delivered_at,
      text:proxyCard(p)+`\n${fav?'⭐':'دریافت'}: ${fmtDate(p.delivered_at)}${p.active?'':'\n⚠️ دیگر فعال نیست'}`,
      row:[btn(`📋 کپی #${p.id}`,`copy:p:${p.id}`),
       ...(fav?[btn(`⭐ حذف #${p.id}`,`fav:${p.id}`)]:[btn(`🔴 خراب #${p.id}`,`report:${p.id}`)])]})),
-    ...(cr.results??[]).map(c=>({at:c.delivered_at,
+    ...(cr?.results??[]).map(c=>({at:c.delivered_at,
      text:configCard(c)+`\n${fav?'⭐':'دریافت'}: ${fmtDate(c.delivered_at)}${c.active?'':'\n⚠️ دیگر فعال نیست'}`,
      row:[btn(`📋 کپی #${c.id}`,`copy:c:${c.id}`),
       ...(fav?[btn(`⭐ حذف #${c.id}`,`cfav:${c.id}`)]:[btn(`🔴 خراب #${c.id}`,`creport:${c.id}`)])]})),
@@ -363,7 +374,8 @@ export async function botCommand(ctx:Ctx):Promise<boolean>{
    const id=parsePositiveInt(ctx.args[0]);if(!id){await reply(ctx,'فرمت: /reportdead ID');return true;}
    await handleReport(ctx,id,false);return true;}
   case '/sources':{
-   const sources=await listSources(env);
+   const sources=await dbTry(()=>listSources(env),null);
+   if(!sources){await reply(ctx,DEGRADED_MSG,backMenu);return true;}
    const all=sources.filter(s=>s.enabled);
    const page=Math.max(0,(parsePositiveInt(ctx.args[0])??1)-1);
    const enabled=all.slice(page*15,page*15+15);
@@ -376,10 +388,11 @@ export async function botCommand(ctx:Ctx):Promise<boolean>{
     `${s.last_status==='error'?'🟠':'🟢'} <b>${esc(s.name)}</b> | اعتماد ${faNum(s.trust_tier)} | ${s.verified?'بررسی‌شده توسط منبع':'با بررسی سلامت ما'}\n${esc(s.attribution)} | مجوز: ${esc(s.license)}\nآخرین به‌روزرسانی: ${s.last_fetched_at?fmtDate(s.last_fetched_at):'—'} | تعداد: ${faNum(s.last_count)}`).join('\n\n'),nav);
    return true;}
   case '/proxystats':case '/stats':{
-   const s=await proxyStats(env);const cs=await configStats(env);
-   const top=await env.DB.prepare(`SELECT country,COUNT(*) n FROM configs WHERE active=1 AND country IS NOT NULL GROUP BY country ORDER BY n DESC LIMIT 8`).all<{country:string;n:number}>();
-   const last=await env.DB.prepare('SELECT MAX(last_fetched_at) t FROM proxy_sources WHERE enabled=1').first<{t:number}>();
-   await reply(ctx,`📊 <b>آمار عمومی</b>\nپروکسی سالم آماده تحویل: ${faNum(s.deliverable)} از ${faNum(s.total)} فعال | FakeTLS: ${faNum(s.fakeTls)} | تحویل: ${faNum(s.deliveries)} | منبع فعال: ${faNum(s.sources)}\nپروکسی فعال: ${s.byProtocol.map(p=>`${esc(p.protocol)} ${faNum(p.n)}`).join(' | ')}\nکانفیگ فعال: ${cs.byType.map(t=>`${esc(t.type)} ${faNum(t.n)} (سالم تازه ${faNum(t.healthy)})`).join(' | ')}\nکشورهای برتر کانفیگ: ${(top.results??[]).map(c=>flagEmoji(c.country)+' '+esc(c.country)+' '+faNum(c.n)).join(' | ')}\nآخرین به‌روزرسانی منابع: ${last?.t?fmtDate(last.t):'—'}`);
+   const s=await proxyStats(env).catch(()=>({deliverable:0,total:0,fakeTls:0,deliveries:0,sources:0,byProtocol:[] as {protocol:string;n:number}[]}));
+   const cs=await configStats(env).catch(()=>({byType:[] as {type:string;n:number;healthy:number}[]}));
+   const top=await dbTry(async()=>env.DB.prepare(`SELECT country,COUNT(*) n FROM configs WHERE active=1 AND country IS NOT NULL GROUP BY country ORDER BY n DESC LIMIT 8`).all<{country:string;n:number}>(),null);
+   const last=await dbTry(async()=>env.DB.prepare('SELECT MAX(last_fetched_at) t FROM proxy_sources WHERE enabled=1').first<{t:number}>(),null);
+   await reply(ctx,`📊 <b>آمار عمومی</b>\nپروکسی سالم آماده تحویل: ${faNum(s.deliverable)} از ${faNum(s.total)} فعال | FakeTLS: ${faNum(s.fakeTls)} | تحویل: ${faNum(s.deliveries)} | منبع فعال: ${faNum(s.sources)}\nپروکسی فعال: ${s.byProtocol.map(p=>`${esc(p.protocol)} ${faNum(p.n)}`).join(' | ')}\nکانفیگ فعال: ${cs.byType.map(t=>`${esc(t.type)} ${faNum(t.n)} (سالم تازه ${faNum(t.healthy)})`).join(' | ')}\nکشورهای برتر کانفیگ: ${(top?.results??[]).map(c=>flagEmoji(c.country)+' '+esc(c.country)+' '+faNum(c.n)).join(' | ')}\nآخرین به‌روزرسانی منابع: ${last?.t?fmtDate(last.t):'—'}`);
    return true;}
   case '/delete_my_data':{
    await reply(ctx,'🗑 تاریخچه، علاقه‌مندی، اعلان و گزارش‌هایت حذف شود؟\nفقط یک رکورد ناشناس برای جلوگیری از دورزدن مسدودیت/زمان انتظار می‌ماند. برگشت‌پذیر نیست.',
@@ -680,8 +693,9 @@ export async function botCallback(ctx:Ctx,data:string):Promise<boolean>{
  if(data==='best'){await botCommand({...ctx,cmd:'/best',args:[],rest:''});return true;}
  if(data==='operator'){await botCommand({...ctx,cmd:'/operator',args:[],rest:''});return true;}
  const opM=data.match(/^operator:(irancell|mci|rightel|wifi|other)$/);
- if(opM){await ctx.env.DB.prepare('UPDATE users SET operator=? WHERE telegram_id=?')
-   .bind(opM[1],ctx.user.telegram_id).run();
+ if(opM){await dbTry(async()=>{await ctx.env.DB.prepare(
+   'UPDATE users SET operator=? WHERE telegram_id=?').bind(opM[1],ctx.user.telegram_id).run();},undefined);
+  ctx.user.operator=opM[1];
   await reply(ctx,`📶 اپراتورت ثبت شد: <b>${esc(operatorLabel(opM[1]))}</b>؛ رتبه‌بندی بهترین اتصال بر اساس تجربه همین شبکه می‌شود.`,
    [[btn('🎯 بهترین اتصال برای من','best')],...backMenu]);return true;}
  if(data==='invite'){await botCommand({...ctx,cmd:'/invite',args:[],rest:''});return true;}
@@ -795,8 +809,9 @@ export async function botCallback(ctx:Ctx,data:string):Promise<boolean>{
  if(data==='cooldown'){await botCommand({...ctx,cmd:'/cooldown',args:[],rest:''});return true;}
  if(data==='notify_on'){await botCommand({...ctx,cmd:'/notify',args:['on'],rest:'on'});return true;}
  if(data==='notify'){
-  const cur=await ctx.env.DB.prepare('SELECT telegram_id FROM notify_optin WHERE telegram_id=? AND kind=?')
-   .bind(ctx.user.telegram_id,'cooldown').first();
+  const cur=await dbTry(async()=>ctx.env.DB.prepare(
+   'SELECT telegram_id FROM notify_optin WHERE telegram_id=? AND kind=?')
+   .bind(ctx.user.telegram_id,'cooldown').first(),null);
   await botCommand({...ctx,cmd:'/notify',args:[cur?'off':'on'],rest:cur?'off':'on'});return true;}
  if(data==='lang'){await botCommand({...ctx,cmd:'/lang',args:[],rest:''});return true;}
  if(data==='country'||data==='countries'){await botCommand({...ctx,cmd:'/countries',args:[],rest:''});return true;}

@@ -4,6 +4,15 @@ import { runCron } from './cron';
 import { nowSec, verifyWebhookSecret } from './utils';
 import { statusPage, miniAppPage, miniAppApi, serveSubscription } from './webapp';
 
+// In-isolate dedupe fallback for when D1 is unavailable (free-tier daily
+// quota): without it Telegram retries would re-deliver the same update.
+const memSeen=new Map<number,number>();
+function memDuplicate(updateId:number):boolean{
+ const now=nowSec();
+ if(memSeen.size>2000)for(const[k,at]of memSeen)if(now-at>3600)memSeen.delete(k);
+ if(memSeen.has(updateId))return true;
+ memSeen.set(updateId,now);return false;}
+
 export default {
  async fetch(request:Request,env:Env,_ctx:ExecutionContext):Promise<Response>{
   const url=new URL(request.url);
@@ -31,14 +40,22 @@ export default {
   try{update=JSON.parse(raw) as TgUpdate;}catch{return new Response('Bad JSON',{status:400});}
   if(!update||typeof update!=='object'||!Number.isSafeInteger(update.update_id))
    return new Response('Bad update',{status:400});
-  const inserted=await env.DB.prepare('INSERT OR IGNORE INTO processed_updates(update_id,processed_at) VALUES(?,?)')
-   .bind(update.update_id,nowSec()).run();
-  if(!inserted.meta.changes)return Response.json({ok:true,duplicate:true});
+  // Dedupe must never block the reply: if D1 is down (quota), fall back to
+  // in-memory dedupe and still handle the update from the GitHub pool.
+  let duplicate=memDuplicate(update.update_id);
+  if(!duplicate){
+   try{
+    const inserted=await env.DB.prepare('INSERT OR IGNORE INTO processed_updates(update_id,processed_at) VALUES(?,?)')
+     .bind(update.update_id,nowSec()).run();
+    duplicate=!inserted.meta.changes;
+   }catch(e){console.error('webhook dedupe degraded (D1 unavailable)',
+     e instanceof Error?e.message:String(e));}}
+  if(duplicate)return Response.json({ok:true,duplicate:true});
+  // Always ack 200 once the secret checks out: a 500 makes Telegram retry
+  // the same update for hours and the user sees a dead bot. Handler errors
+  // are logged (no message text) and the handler itself sends fallbacks.
   try{await handleUpdate(env,update);}
-  catch(err){console.error('handleUpdate failed',err instanceof Error?err.message:String(err));
-   await env.DB.prepare('DELETE FROM processed_updates WHERE update_id=?')
-    .bind(update.update_id).run().catch(()=>undefined);
-   return Response.json({ok:false},{status:500});}
+  catch(err){console.error('handleUpdate failed',err instanceof Error?err.message:String(err));}
   return Response.json({ok:true});
  },
  async scheduled(_event:ScheduledEvent,env:Env,ctx:ExecutionContext):Promise<void>{

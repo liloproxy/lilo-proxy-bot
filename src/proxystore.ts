@@ -195,9 +195,10 @@ export async function deliverProxies(env:Env,user:UserRow,f:ProxyFilter,count=1,
  const cd=await claimCooldown(env,user);
  if(!cd.allowed)return{ok:false,proxies:[],error:cd.error};
  try{
-  const recent=await env.DB.prepare(`SELECT proxy_id FROM proxy_deliveries
-   WHERE telegram_id=? ORDER BY id DESC LIMIT 20`).bind(user.telegram_id)
-   .all<{proxy_id:number}>();
+  const recent=await (async()=>{try{return await env.DB.prepare(
+   `SELECT proxy_id FROM proxy_deliveries WHERE telegram_id=? ORDER BY id DESC LIMIT 20`)
+   .bind(user.telegram_id).all<{proxy_id:number}>();}
+   catch{return{results:[] as {proxy_id:number}[]};}})();
   const recentIds=new Set((recent.results??[]).map(r=>r.proxy_id));
   const pool=await queryProxies(env,{...f,includeUntestedForCheck:true,limit:50});
   // Prefer fresh hosts and avoid repeating the user's recent deliveries;
@@ -214,7 +215,7 @@ export async function deliverProxies(env:Env,user:UserRow,f:ProxyFilter,count=1,
     if(checks>=6)continue;
     checks++;
     const r=await checkProxy(cand,deps);
-    await recordCheck(env,cand,r);
+    await recordCheck(env,cand,r).catch(()=>undefined);
     if(!r.ok)continue;
     accepted.push({...cand,health:'verified',health_method:r.method,last_health_at:nowSec(),latency_ms:r.latencyMs});
    }else accepted.push(cand);
@@ -225,8 +226,9 @@ export async function deliverProxies(env:Env,user:UserRow,f:ProxyFilter,count=1,
   const deliveryIds:number[]=[];
   for(const p of accepted){
    await snapshotProxy(env,p).catch(()=>undefined);
-   const ins=await env.DB.prepare('INSERT INTO proxy_deliveries(telegram_id,proxy_id,cost,created_at) VALUES(?,?,0,?) RETURNING id')
-    .bind(user.telegram_id,p.id,nowSec()).first<{id:number}>();
+   const ins=await (async()=>{try{return await env.DB.prepare(
+    'INSERT INTO proxy_deliveries(telegram_id,proxy_id,cost,created_at) VALUES(?,?,0,?) RETURNING id')
+    .bind(user.telegram_id,p.id,nowSec()).first<{id:number}>();}catch{return null;}})();
    if(ins)deliveryIds.push(ins.id);}
   await consumeCooldown(env,user,'proxy:'+(f.protocol??'any'),accepted[0]!.id,cd.replacement,cd.token);
   return{ok:true,proxies:accepted,replacement:cd.replacement,deliveryIds};
@@ -279,8 +281,9 @@ export async function snapshotProxy(env:Env,p:ProxyRow):Promise<void>{
 export async function proxyStats(env:Env){
  const pool=await freshPool(env);
  if(pool){const st=poolProxyStats(pool);
-  const d=await env.DB.prepare('SELECT COUNT(*) n FROM proxy_deliveries')
-   .first<{n:number}>().catch(()=>null);
+  const d=await (async()=>{try{return await env.DB.prepare(
+   'SELECT COUNT(*) n FROM proxy_deliveries').first<{n:number}>();}
+   catch{return null;}})();
   return{...st,deliveries:d?.n??0};}
  return cachedJson(env,'stats_proxy_cache',isFreeProfile(env)?3600:300,async()=>{
  const now=nowSec();

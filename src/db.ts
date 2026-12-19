@@ -6,7 +6,24 @@ export async function audit(env:Env,actorId:number|null,action:string,targetType
   .bind(actorId,action.slice(0,80),targetType?.slice(0,80)??null,targetId?.slice(0,120)??null,safe,nowSec()).run().catch(()=>undefined);}
 export async function getUser(env:Env,id:number):Promise<UserRow|null>{
  return env.DB.prepare('SELECT * FROM users WHERE telegram_id=?').bind(id).first<UserRow>();}
+// When D1 is unavailable (e.g. free-tier daily quota exhausted), the bot must
+// still answer: synthesize the user from the Telegram update + configured
+// owner/admin IDs and skip persistence. Delivery then comes from the GitHub
+// pool; only DB-backed features (favorites/history/ban list) pause.
+export function syntheticUser(env:Env,tg:TgUser):UserRow{
+ const owners=parseIds(env.OWNER_IDS),admins=parseIds(env.ADMIN_IDS);const now=nowSec();
+ return{telegram_id:tg.id,username:tg.username??null,first_name:tg.first_name??null,
+  last_name:tg.last_name??null,language_code:tg.language_code??null,
+  role:owners.has(tg.id)?'owner':admins.has(tg.id)?'admin':'user',
+  credits:0,unlimited:0,vip_until:null,banned:0,referred_by:null,state:null,
+  state_data:null,created_at:now,updated_at:now,last_seen_at:now,
+  operator:null,device:null,referral_code:null,cooldown_bonus_min:0,degraded:1};}
 export async function ensureUser(env:Env,tg:TgUser):Promise<{user:UserRow;created:boolean}>{
+ try{return await ensureUserDb(env,tg);}
+ catch(e){console.error('ensureUser degraded (D1 unavailable)',
+  e instanceof Error?e.message:String(e));
+  return{user:syntheticUser(env,tg),created:false};}}
+async function ensureUserDb(env:Env,tg:TgUser):Promise<{user:UserRow;created:boolean}>{
  const existing=await getUser(env,tg.id);const now=nowSec();
  const owners=parseIds(env.OWNER_IDS),admins=parseIds(env.ADMIN_IDS);
  const configured=owners.size>0||admins.size>0;
@@ -27,13 +44,19 @@ export async function ensureUser(env:Env,tg:TgUser):Promise<{user:UserRow;create
   clean(tg.last_name,64),clean(tg.language_code,16),role,now,now,now).run();
  const user=await getUser(env,tg.id);if(!user)throw new Error('user create failed');
  return{user,created:true};}
+const memRate=new Map<string,{windowStart:number;count:number}>();
 export async function rateLimit(env:Env,userId:number,action:string,limit:number,windowSec=60):Promise<boolean>{
  const now=nowSec();const windowStart=Math.floor(now/windowSec)*windowSec;
- const row=await env.DB.prepare(`INSERT INTO rate_limits(telegram_id,action,window_start,count)
-  VALUES(?,?,?,1) ON CONFLICT(telegram_id,action,window_start)
-  DO UPDATE SET count=count+1 RETURNING count`)
-  .bind(userId,action,windowStart).first<{count:number}>();
- return (row?.count??1)<=limit;}
+ try{
+  const row=await env.DB.prepare(`INSERT INTO rate_limits(telegram_id,action,window_start,count)
+   VALUES(?,?,?,1) ON CONFLICT(telegram_id,action,window_start)
+   DO UPDATE SET count=count+1 RETURNING count`)
+   .bind(userId,action,windowStart).first<{count:number}>();
+  return (row?.count??1)<=limit;
+ }catch{ // D1 down: in-memory fallback so abuse limits still roughly apply
+  const key=userId+':'+action;const cur=memRate.get(key);
+  if(!cur||cur.windowStart!==windowStart){memRate.set(key,{windowStart,count:1});return true;}
+  cur.count++;return cur.count<=limit;}}
 export async function deleteMyData(env:Env,userId:number):Promise<void>{
  const stmts=[
   'DELETE FROM proxy_deliveries WHERE telegram_id=?',

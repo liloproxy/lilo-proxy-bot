@@ -127,9 +127,10 @@ export async function deliverConfig(env:Env,user:UserRow,f:ConfigFilter):
  const cd=await claimCooldown(env,user);
  if(!cd.allowed)return{ok:false,error:cd.error};
  try{
-  const recent=await env.DB.prepare(`SELECT config_id FROM config_deliveries
-   WHERE telegram_id=? ORDER BY id DESC LIMIT 20`).bind(user.telegram_id)
-   .all<{config_id:number}>();
+  const recent=await (async()=>{try{return await env.DB.prepare(
+   `SELECT config_id FROM config_deliveries WHERE telegram_id=? ORDER BY id DESC LIMIT 20`)
+   .bind(user.telegram_id).all<{config_id:number}>();}
+   catch{return{results:[] as {config_id:number}[]};}})();
   const recentIds=new Set((recent.results??[]).map(r=>r.config_id));
   const pool=await queryConfigs(env,{...f,limit:50});
   const freshPool=pool.filter(c=>!recentIds.has(c.id));
@@ -141,13 +142,14 @@ export async function deliverConfig(env:Env,user:UserRow,f:ConfigFilter):
    if(!fresh){
     if(checks>=6)continue;checks++;
     const r=await checkConfig(env,cand);
-    await recordConfigCheck(env,cand,r);
+    await recordConfigCheck(env,cand,r).catch(()=>undefined);
     if(!r.ok)continue;
     cand.health='verified';cand.health_method=r.method;cand.last_health_at=nowSec();
     if(r.latencyMs)cand.latency_ms=r.latencyMs;}
    await snapshotConfig(env,cand).catch(()=>undefined);
-   const ins=await env.DB.prepare('INSERT INTO config_deliveries(telegram_id,config_id,created_at) VALUES(?,?,?) RETURNING id')
-    .bind(user.telegram_id,cand.id,nowSec()).first<{id:number}>();
+   const ins=await (async()=>{try{return await env.DB.prepare(
+    'INSERT INTO config_deliveries(telegram_id,config_id,created_at) VALUES(?,?,?) RETURNING id')
+    .bind(user.telegram_id,cand.id,nowSec()).first<{id:number}>();}catch{return null;}})();
    await consumeCooldown(env,user,'config:'+cand.type,cand.id,cd.replacement,cd.token);
    return{ok:true,config:cand,replacement:cd.replacement,deliveryId:ins?.id};}
   await releaseCooldown(env,user,cd.token);
