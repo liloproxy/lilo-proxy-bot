@@ -1,0 +1,26 @@
+{
+ "devDependencies": {
+  "@cloudflare/workers-types": "^4.20251213.0",
+  "@types/node": "^26.6.12",
+  "tsx": "^4.21.0",
+  "typescript": "^5.9.3",
+  "wrangler": "^4.54.0"
+ },
+ "name": "lilo-proxy-telegram-bot",
+ "private": true,
+ "scripts": {
+  "check": "npm run typecheck && npm test",
+  "db:migrate:local": "wrangler d1 migrations apply lilo-proxy-db --local",
+  "db:migrate:remote": "wrangler d1 migrations apply lilo-proxy-db --remote",
+  "deploy": "wrangler deploy",
+  "dev": "wrangler dev",
+  "test": "tsx --test tests/*.test.ts",
+  "typecheck": "tsc --noEmit",
+  "webhook:info": "node scripts/webhook-info.mjs",
+  "webhook:set": "node scripts/set-webhook.mjs",
+  "features:gen": "tsx scripts/gen-features.ts",
+  "pool:build": "tsx pipeline/build-pool.ts"
+ },
+ "type": "module",
+ "version": "2.0.0"
+}

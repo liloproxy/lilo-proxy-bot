@@ -1,0 +1,16 @@
+node_modules/
+.wrangler/
+.dev.vars
+.env
+dist/
+*.log
+.local-state/
+backups/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+dist-pool/
+.pool-state/
+node_modules
+__pycache__/
+*.pyc

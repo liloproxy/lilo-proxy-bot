@@ -1,0 +1,6 @@
+[Unit]
+Description=Lilo Proxy DB backup
+[Service]
+Type=oneshot
+WorkingDirectory=/home/hatch/workspace/telegram-proxy-bot
+ExecStart=/usr/bin/python3 /home/hatch/workspace/telegram-proxy-bot/scripts/backup-db.py

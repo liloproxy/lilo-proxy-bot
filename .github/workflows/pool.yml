@@ -1,0 +1,43 @@
+name: Build ready pool
+# Heavy pipeline: fetch 55 public sources, dedupe, GeoIP, health-check,
+# publish pool.json.gz + stats.json as rolling release assets (tag
+# pool-latest, overwritten each run = no commit churn). No secrets needed:
+# sources are public; the bot token stays in Cloudflare.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: pool
+  cancel-in-progress: false
+jobs:
+  pool:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Restore pipeline state (ETags, GeoIP cache, previous pool)
+        uses: actions/cache@v4
+        with:
+          path: .pool-state
+          key: pool-state-${{ github.run_id }}
+          restore-keys: pool-state-
+      - run: npm ci --ignore-scripts
+      - name: Build verified ready pool
+        run: npm run pool:build
+      - name: Publish rolling release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view pool-latest >/dev/null 2>&1 || \
+            gh release create pool-latest --title "Ready pool (auto)" \
+              --notes "Verified proxy/config pool, rebuilt every 15 minutes by GitHub Actions. Consumed by the @LiloProxyBot Worker."
+          gh release upload pool-latest dist-pool/pool.json.gz dist-pool/stats.json dist-pool/pool.sha256 --clobber

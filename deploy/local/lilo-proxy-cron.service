@@ -1,0 +1,17 @@
+[Unit]
+Description=Lilo Proxy local cron trigger (source refresh + health checks)
+After=network-online.target lilo-proxy-worker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/hatch/workspace/telegram-proxy-bot
+ExecStart=/usr/bin/python3 /home/hatch/workspace/telegram-proxy-bot/scripts/local-cron.py
+PassEnvironment=https_proxy http_proxy HTTPS_PROXY HTTP_PROXY ALL_PROXY all_proxy NO_PROXY no_proxy NODE_USE_ENV_PROXY
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

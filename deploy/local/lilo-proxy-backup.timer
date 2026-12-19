@@ -1,0 +1,7 @@
+[Unit]
+Description=Daily Lilo Proxy DB backup
+[Timer]
+OnCalendar=daily
+Persistent=true
+[Install]
+WantedBy=timers.target

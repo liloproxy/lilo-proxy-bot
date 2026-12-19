@@ -1,0 +1,32 @@
+{
+ "$schema": "node_modules/wrangler/config-schema.json",
+ "compatibility_date": "2025-12-18",
+ "d1_databases": [
+  {
+   "binding": "DB",
+   "database_id": "929b5e1c-4001-4a0a-833a-83403da6ff97",
+   "database_name": "lilo-proxy-db",
+   "migrations_dir": "migrations"
+  }
+ ],
+ "main": "src/index.ts",
+ "name": "lilo-proxy-bot",
+ "observability": {
+  "enabled": true
+ },
+ "triggers": {
+  "crons": [
+   "*/5 * * * *"
+  ]
+ },
+ "vars": {
+  "BOT_USERNAME": "LiloProxyBot",
+  "COOLDOWN_SEC": "1800",
+  "RUNTIME_PROFILE": "cloudflare-free",
+  "PUBLIC_URL": "https://lilo-proxy-bot.liloproxy.workers.dev",
+  "POOL_MODE": "off",
+  "POOL_URL": "",
+  "POOL_MAX_AGE_SEC": "2700"
+ },
+ "workers_dev": true
+}
