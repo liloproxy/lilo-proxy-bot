@@ -25,9 +25,9 @@ const now=Math.floor(Date.now()/1000);
 const arg=(k:string,d:number)=>{const v=process.argv.find(a=>a.startsWith('--'+k+'='));
  return v?Number(v.split('=')[1]):d;};
 const NO_CHECK=process.argv.includes('--no-check');
-const CHECK_PROXY_LIMIT=arg('check-proxies',4000);
-const CHECK_CONFIG_LIMIT=arg('check-configs',3000);
-const CONCURRENCY=arg('concurrency',150);
+const CHECK_PROXY_LIMIT=arg('check-proxies',2500);
+const CHECK_CONFIG_LIMIT=arg('check-configs',2000);
+const CONCURRENCY=arg('concurrency',300);
 const OUT=process.env.POOL_OUT??'dist-pool';
 const STATE=process.env.POOL_STATE??'.pool-state';
 mkdirSync(OUT,{recursive:true});mkdirSync(STATE,{recursive:true});
@@ -81,7 +81,7 @@ async function fetchSource(source:Source):Promise<Fetched>{
   let url=source.url,res:Response|null=null;
   for(let hop=0;hop<=3;hop++){
    if(!isSafeSourceUrl(url))throw new Error('unsafe redirect');
-   res=await fetch(url,{redirect:'manual',headers,signal:AbortSignal.timeout(60000)});
+   res=await fetch(url,{redirect:'manual',headers,signal:AbortSignal.timeout(30000)});
    if([301,302,303,307,308].includes(res.status)){
     const loc=res.headers.get('location');if(!loc)throw new Error('redirect w/o location');
     url=new URL(loc,url).href;continue;}
@@ -114,7 +114,9 @@ async function fetchSource(source:Source):Promise<Fetched>{
  }catch(e){return{source,proxies:[],configs:[],ok:false,
   error:e instanceof Error?e.message:String(e)};}}
 
-const fetched=await mapLimit(sources,8,fetchSource);
+const t0=Date.now();
+const fetched=await mapLimit(sources,16,fetchSource);
+console.log(`stage fetch: ${Math.round((Date.now()-t0)/1000)}s`);
 for(const f of fetched)console.log(f.ok
  ?`${f.source.name}: ${f.proxies.length+f.configs.length}${f.unchanged?' (304 carryover)':''}`
  :`${f.source.name}: ERROR ${f.error}`);
@@ -197,23 +199,28 @@ const configRows:ConfigRow[]=[...cMap.values()].map(m=>{
  .sort((a,b)=>b.score-a.score);
 
 if(!NO_CHECK){
- await mapLimit(proxyRows.slice(0,CHECK_PROXY_LIMIT),CONCURRENCY,async p=>{
+ const tCheck=Date.now();
+ await Promise.all([
+ mapLimit(proxyRows.slice(0,CHECK_PROXY_LIMIT),CONCURRENCY,async p=>{
   const r=await checkProxy(p,{socketFactory:nodeSocketFactory});
-  p.last_checked_at=now;p.health_method=r.method;
-  if(r.ok){p.health='verified';p.last_health_at=now;p.latency_ms=r.latencyMs;
+  const checkedAt=Math.floor(Date.now()/1000);
+  p.last_checked_at=checkedAt;p.health_method=r.method;
+  if(r.ok){p.health='verified';p.last_health_at=checkedAt;p.latency_ms=r.latencyMs;
    p.consecutive_success=1;p.score=Math.min(100,p.score+2);}
   else if(p.health!=='source_verified'){p.health='dead';p.active=0;}
   // source_verified but our probe failed: keep label honest, demote score;
   // Worker rechecks on delivery before sending.
-  else p.score=Math.max(0,p.score-15);});
- await mapLimit(configRows.slice(0,CHECK_CONFIG_LIMIT),CONCURRENCY,async c=>{
+  else p.score=Math.max(0,p.score-15);}),
+ mapLimit(configRows.slice(0,CHECK_CONFIG_LIMIT),CONCURRENCY,async c=>{
   if(UDP.has(c.type)||((c.type==='openvpn'||c.type==='vpngate')&&(c.transport??'udp')==='udp')){
    c.health_method=UDP.has(c.type)?'udp-source-verified':'openvpn-udp-source';return;}
   const r=await tcpCheck(c.host,c.port);
   c.health_method=r.method;
-  if(r.ok){c.health='verified';c.last_health_at=now;c.latency_ms=r.latencyMs;}
+  if(r.ok){c.health='verified';c.last_health_at=Math.floor(Date.now()/1000);c.latency_ms=r.latencyMs;}
   else if(c.health!=='source_verified'){c.health='dead';c.active=0;}
-  else c.score=Math.max(0,c.score-15);});
+  else c.score=Math.max(0,c.score-15);}),
+ ]);
+ console.log(`stage health-check: ${Math.round((Date.now()-tCheck)/1000)}s`);
 }
 
 // Ready pool only: verified by us, or fresh source-verified (honest label).
@@ -228,7 +235,8 @@ const readyProxies=capPer(proxyRows.filter(p=>p.active&&
 const readyConfigs=capPer(configRows.filter(c=>c.active&&
  ['verified','source_verified'].includes(c.health)),c=>c.type,1000,4000);
 
-const stats:PoolStats={generatedAt:now,sourcesTotal:sources.length,
+const generatedAt=Math.floor(Date.now()/1000);
+const stats:PoolStats={generatedAt,sourcesTotal:sources.length,
  sourcesOk:fetched.filter(f=>f.ok).length,sourcesFailed:fetched.filter(f=>!f.ok).length,
  proxiesTotal:proxyRows.length,proxiesDeliverable:readyProxies.length,
  configsTotal:configRows.length,configsHealthy:readyConfigs.length,
@@ -241,7 +249,7 @@ for(const p of readyProxies){stats.byProtocol[p.protocol]=(stats.byProtocol[p.pr
 for(const c of readyConfigs){const t=stats.byType[c.type]??={n:0,healthy:0};
  t.n++;t.healthy++;stats.byType[c.type]=t;}
 
-const pool:Pool={version:1,generatedAt:now,stats,proxies:readyProxies,configs:readyConfigs};
+const pool:Pool={version:1,generatedAt,stats,proxies:readyProxies,configs:readyConfigs};
 const json=JSON.stringify(pool);
 writeFileSync(`${OUT}/pool.json.gz`,gzipSync(json,{level:9}));
 writeFileSync(`${OUT}/stats.json`,JSON.stringify(stats,null,1));
